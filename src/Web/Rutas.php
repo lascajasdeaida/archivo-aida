@@ -66,7 +66,8 @@ final class Rutas
             }
             $email = Usuarios::normalizarEmail((string)($_POST['email'] ?? ''));
             $intentos = new Intentos(self::db());
-            if ($intentos->loginBloqueado($email)) {
+            $reserva = $intentos->reservarLogin($email);
+            if ($reserva === null) {
                 // Mismo mensaje exista o no la cuenta; no se prueba la contraseña mientras dure el bloqueo
                 usleep(400000);
                 App::render('login', ['error' => 'Demasiados intentos fallidos. Esperá unos minutos antes de volver a probar, o usá “Olvidé mi contraseña”.']);
@@ -76,12 +77,12 @@ final class Rutas
             $st->execute([$email]);
             $u = $st->fetch();
             if ($u && password_verify((string)($_POST['clave'] ?? ''), $u['password_hash']) && $u['rol'] !== 'visitante') {
-                $intentos->loginCorrecto($email);
+                $intentos->loginCorrecto($reserva);
                 App::abrirSesionUsuario($u);
                 (new Usuarios(self::db()))->registrarIngreso((int)$u['id']);
                 App::redirigir('cajas');
             }
-            $intentos->loginFallido($email);
+            // El intento fallido ya quedó contado en la reserva
             $error = 'Usuario o contraseña incorrectos.';
             usleep(400000);
         }
@@ -1919,7 +1920,12 @@ final class Rutas
     private static function mandarEnlace(Usuarios $us, int $id, string $tipo): string
     {
         $u = $us->buscar($id);
-        $url = self::urlAcceso($us->crearEnlace($id, $tipo), true);
+        // El enlace queda atado al correo que se leyó acá: si cambia en el medio, no se emite (o no vale)
+        $valor = $u ? $us->crearEnlace($id, $tipo, (string)$u['email']) : null;
+        if ($valor === null) {
+            return 'El usuario cambió mientras se generaba el enlace (correo o estado). Revisá los datos y volvé a mandarlo.';
+        }
+        $url = self::urlAcceso($valor, true);
         $enviado = Correo::enviar((string)$u['email'],
             $tipo === 'alta' ? 'Tu acceso al backoffice · Las cajas de Aída' : 'Restablecer tu contraseña · Las cajas de Aída',
             Usuarios::textoCorreo($tipo, $url, $u['nombre']));
@@ -1970,9 +1976,10 @@ final class Rutas
                 $us = new Usuarios(self::db());
                 $u = $us->porEmail($email);
                 if ($u && (int)$u['activo'] && $u['rol'] !== 'visitante' && !$us->enlaceReciente((int)$u['id'])) {
-                    $valor = $us->crearEnlace((int)$u['id'], 'restablecer');
-                    $url = self::urlAcceso($valor, false);
-                    if (!$url || !Correo::enviar($u['email'], 'Restablecer tu contraseña · Las cajas de Aída', Usuarios::textoCorreo('restablecer', $url, $u['nombre']))) {
+                    // Atado al correo pedido: si un administrador lo cambió recién, no se emite (o no vale)
+                    $valor = $us->crearEnlace((int)$u['id'], 'restablecer', (string)$u['email']);
+                    $url = $valor === null ? null : self::urlAcceso($valor, false);
+                    if ($valor !== null && (!$url || !Correo::enviar($u['email'], 'Restablecer tu contraseña · Las cajas de Aída', Usuarios::textoCorreo('restablecer', $url, $u['nombre'])))) {
                         $us->anularEnlaces((int)$u['id']);
                         error_log('[aida-bo] olvide: no se pudo mandar el correo (revisar config correo / backoffice.url)');
                     }
@@ -2023,13 +2030,15 @@ final class Rutas
         if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             App::verificarPost();
             $intentos = new Intentos(self::db());
-            if ($intentos->loginBloqueado((string)$u['email'])) {
+            $reserva = $intentos->reservarLogin((string)$u['email']);
+            if ($reserva === null) {
                 $error = 'Demasiados intentos fallidos. Esperá unos minutos antes de volver a probar.';
             } elseif (!password_verify((string)($_POST['actual'] ?? ''), (string)$u['password_hash'])) {
-                $intentos->loginFallido((string)$u['email']);
+                // El intento fallido ya quedó contado en la reserva
                 $error = 'La contraseña actual no es correcta.';
                 usleep(400000);
             } else {
+                $intentos->loginCorrecto($reserva);
                 $clave = (string)($_POST['clave'] ?? '');
                 $error = Usuarios::errorClave($clave, (string)($_POST['clave2'] ?? ''), (string)$u['email']);
                 if (!$error) {

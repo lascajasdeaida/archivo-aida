@@ -7,7 +7,9 @@ namespace Aida;
  * Usuarios del backoffice: alta, edición, baja (desactivar; no se borra nada), contraseñas y enlaces de acceso.
  *
  * Enlaces de acceso: un valor al azar de 32 bytes que viaja solo en el enlace. En la base queda su hash SHA-256,
- * el vencimiento y si ya se usó. Generar uno nuevo anula los anteriores sin usar del mismo usuario.
+ * el vencimiento, si ya se usó y el correo al que se mandó. Generar uno nuevo anula los anteriores sin usar del mismo usuario.
+ * Un enlace solo vale si el usuario sigue teniendo el correo con que se emitió: si el correo cambia mientras se está
+ * emitiendo uno, el que llega al destinatario anterior no sirve aunque se haya creado después de anular los pendientes.
  * Todos los cambios de datos (no de contraseña) quedan en el historial.
  */
 final class Usuarios
@@ -171,17 +173,46 @@ final class Usuarios
     // ------------------------------------------------------------------
 
     /** Crea un enlace nuevo (anula los anteriores) y devuelve el valor que va en la URL. */
-    public function crearEnlace(int $usuarioId, string $tipo): string
+    /**
+     * Crea un enlace para mandar a $email (el correo del usuario en el momento en que se leyó). Devuelve null si el
+     * usuario ya no tiene ese correo o no está activo: en ese caso no se emite nada.
+     */
+    public function crearEnlace(int $usuarioId, string $tipo, string $email): ?string
     {
         if (!isset(self::VIGENCIA[$tipo])) {
             throw new \InvalidArgumentException("Tipo de enlace desconocido: $tipo");
         }
-        $this->anularEnlaces($usuarioId);
-        $valor = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
-        $this->db->prepare('INSERT INTO usuario_token (usuario_id, hash, tipo, vence_en, creado_por)
-                            VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? HOUR), ?)')
-                 ->execute([$usuarioId, hash('sha256', $valor), $tipo, self::VIGENCIA[$tipo], $this->actorId]);
-        return $valor;
+        $email = self::normalizarEmail($email);
+        $propia = !$this->db->inTransaction();
+        if ($propia) {
+            $this->db->beginTransaction();
+        }
+        try {
+            // Bloquea la fila del usuario: un cambio de correo simultáneo espera o ya se ve acá
+            $st = $this->db->prepare('SELECT email, activo FROM usuario WHERE id = ? FOR UPDATE');
+            $st->execute([$usuarioId]);
+            $u = $st->fetch();
+            if (!$u || !(int)$u['activo'] || self::normalizarEmail((string)$u['email']) !== $email) {
+                if ($propia) {
+                    $this->db->rollBack();
+                }
+                return null;
+            }
+            $this->anularEnlaces($usuarioId);
+            $valor = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+            $this->db->prepare('INSERT INTO usuario_token (usuario_id, hash, tipo, email, vence_en, creado_por)
+                                VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? HOUR), ?)')
+                     ->execute([$usuarioId, hash('sha256', $valor), $tipo, $email, self::VIGENCIA[$tipo], $this->actorId]);
+            if ($propia) {
+                $this->db->commit();
+            }
+            return $valor;
+        } catch (\Throwable $t) {
+            if ($propia && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $t;
+        }
     }
 
     /** ¿Ya se mandó un enlace a este usuario hace muy poco? (freno de «Olvidé mi contraseña») */
@@ -193,7 +224,7 @@ final class Usuarios
     }
 
     /**
-     * Enlace vigente (sin usar, sin vencer, usuario activo) o null.
+     * Enlace vigente (sin usar, sin vencer, usuario activo y con el mismo correo al que se mandó) o null.
      * @return array{token_id:int,tipo:string,usuario:array<string,mixed>}|null
      */
     public function enlaceVigente(string $valor): ?array
@@ -203,7 +234,8 @@ final class Usuarios
         }
         $st = $this->db->prepare('SELECT t.id token_id, t.tipo, u.*
                                   FROM usuario_token t JOIN usuario u ON u.id = t.usuario_id
-                                  WHERE t.hash = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1');
+                                  WHERE t.hash = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1
+                                    AND t.email IS NOT NULL AND t.email = u.email');
         $st->execute([hash('sha256', $valor)]);
         $f = $st->fetch();
         if (!$f) {

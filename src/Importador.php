@@ -13,8 +13,8 @@ namespace Aida;
  *    (en algunas pestañas el encabezado está invertido respecto de los datos).
  *  - La clave del registro es caja + n.º de registro → C{caja}R{registro}. La columna de nomenclatura
  *    del Excel solo se usa como control cruzado.
- *  - Acceso: “Nivel de Acceso” si dice Público/Restringido; si no, PRIVADO = VERDADERO/sí/x/privado → restringido,
- *    vacío o FALSO → público; “VERLO” o cualquier otro texto → a_revisar (estado seguro).
+ *  - Acceso: “Nivel de Acceso” si dice Público/Restringido; si no, PRIVADO = VERDADERO/sí/x/privado/1 → restringido,
+ *    vacío, FALSO o 0 → público; “VERLO” o cualquier otro texto o número → a_revisar (estado seguro).
  *  - Es incremental: crea lo nuevo, actualiza lo que cambió y respeta los campos bloqueados
  *    (editados a mano en el backoffice). Nunca borra registros.
  *  - El estado “digitalizado” no lo toca: lo define el escaneo de carpetas.
@@ -562,9 +562,11 @@ final class Importador
         if ($priv === true) {
             return ['restringido', $privTxt];
         }
-        if (is_string($priv) && $privTxt !== null) {
+        // Texto o número (una celda con 1/0 llega como int o float): todo pasa por las mismas reglas.
+        // Un valor que no sea vacío ni falso nunca cae en público (docs/decisiones.md, Acceso).
+        if ((is_string($priv) || is_int($priv) || is_float($priv)) && $privTxt !== null) {
             $k = Texto::clave($privTxt);
-            if (in_array($k, ['verdadero', 'true', 'si', 'privado', 'x'], true)) {
+            if (in_array($k, ['verdadero', 'true', 'si', 'privado', 'x', '1'], true)) {
                 return ['restringido', $privTxt];
             }
             if ($k === 'verlo') {

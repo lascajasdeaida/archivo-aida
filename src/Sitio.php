@@ -436,11 +436,14 @@ final class Sitio
         }
         $cajaVisible = $r['caja_baja'] === null && (int)$r['caja_publicada'];
         $oculto = (bool)self::motivosRegistro($r);
-        // “Retirado” (410) solo si estuvo a la vista y se sacó: caja publicada, no está a revisar y alguien lo despublicó
-        // o le dio de baja. Un borrador, algo a revisar o una caja nunca publicada responden como inexistentes (404),
-        // para no revelar qué códigos existen.
-        $retirado = false;
-        if ($oculto && $cajaVisible && $r['acceso'] !== 'a_revisar' && ($r['eliminado_en'] !== null || !(int)$r['publicado'])) {
+        // “Retirado” (410) solo si estuvo a la vista y se sacó: caja publicada, no está a revisar, alguna vez estuvo
+        // publicado y alguien lo despublicó o le dio de baja. Un borrador (aunque después se dé de baja), algo a revisar
+        // o una caja nunca publicada responden como inexistentes (404), para no revelar qué códigos existen.
+        $retirado = $oculto && $cajaVisible && $r['acceso'] !== 'a_revisar'
+            && ($r['eliminado_en'] !== null || !(int)$r['publicado'])
+            && $this->fuePublicado((int)$r['id']);
+        if ($retirado) {
+            // y hay constancia de que alguien lo sacó (despublicar o baja), no un valor cargado a mano en la base
             $au = $this->db->prepare("SELECT 1 FROM auditoria WHERE entidad = 'registro' AND entidad_id = ?
                 AND (JSON_CONTAINS_PATH(cambios, 'one', '$.publicado', '$.eliminado_en')) AND accion <> 'alta' LIMIT 1");
             $au->execute([(int)$r['id']]);
@@ -450,6 +453,32 @@ final class Sitio
             'estado' => $oculto ? ($retirado ? 'retirado' : 'oculto') : 'visible',
             'caja' => $cajaVisible ? ['id' => (int)$r['caja_id'], 'numero' => (int)$r['caja_numero'], 'nombre' => $r['caja_nombre']] : null,
         ];
+    }
+
+    /**
+     * ¿El registro estuvo publicado alguna vez? Sale del historial: el alta sin «publicado» nace publicada (el valor
+     * por defecto de la columna, como las altas de la importación); un alta con publicado = 0 es un borrador, que cuenta
+     * recién cuando algún cambio posterior lo publica. Sin alta en el historial (datos anteriores) se lo da por publicado.
+     */
+    private function fuePublicado(int $registroId): bool
+    {
+        $st = $this->db->prepare("SELECT accion, cambios FROM auditoria WHERE entidad = 'registro' AND entidad_id = ? ORDER BY id");
+        $st->execute([$registroId]);
+        $hayAlta = false;
+        foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $a) {
+            $c = json_decode((string)$a['cambios'], true) ?: [];
+            if ($a['accion'] === 'alta') {
+                $hayAlta = true;
+                if (!array_key_exists('publicado', $c) || (int)($c['publicado'][1] ?? 1) === 1) {
+                    return true;
+                }
+                continue;
+            }
+            if (array_key_exists('publicado', $c) && (int)($c['publicado'][1] ?? 0) === 1) {
+                return true;
+            }
+        }
+        return !$hayAlta;
     }
 
     /**

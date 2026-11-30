@@ -1,6 +1,7 @@
 -- =====================================================================
 -- Archivo AIDA BORTNIK · Las cajas de Aída
 -- Esquema MySQL / MariaDB · InnoDB · utf8mb4
+-- Versión 1.5 (30/11/2026) — cada enlace de acceso guarda el correo al que se mandó (usuario_token.email)
 -- Versión 1.4 (27/11/2026) — seguridad: versión de sesión por usuario y registro de intentos (intento)
 -- Versión 1.0 (16/11/2026) — origen de archivos intercambiable: id de Drive y si está compartido (archivo_digital)
 -- Versión 0.9 (15/11/2026) — consultas a pedido del sitio público (consulta) y publicación por caja
@@ -281,6 +282,7 @@ CREATE TABLE IF NOT EXISTS usuario_token (
   usuario_id  INT UNSIGNED NOT NULL,
   hash        CHAR(64)     NOT NULL,
   tipo        ENUM('restablecer','alta') NOT NULL,
+  email       VARCHAR(255) NULL,                     -- correo al que se mandó; si el usuario ya tiene otro, el enlace no vale
   vence_en    DATETIME     NOT NULL,
   usado_en    DATETIME     NULL,
   creado_por  INT UNSIGNED NULL,

@@ -24,10 +24,28 @@ inyección de fórmulas en CSV, Host Header en recuperación, límites de las pl
 | Endurecimiento 6 | «Olvidé mi contraseña» sin límite por IP | 5 por hora por IP |
 | Endurecimiento 7 | `bin/crear-usuario.php` no anulaba enlaces ni cerraba sesiones | Usa `Aida\Usuarios` (normaliza el correo, valida la clave, anula y cierra) |
 
+### Segunda revisión (30/11/2026)
+
+| Caso | Problema | Corrección | Prueba |
+|---|---|---|---|
+| R1 | Un `1` numérico en PRIVADO (la celda llega como número) terminaba público | Números y texto siguen la misma regla: `1` → restringido, `0` → público, otro → `a_revisar`; también en `Texto::marcaPrivada` y la corrección masiva | `prueba_privado_numerico_*` |
+| R2 | Un cambio de correo podía cruzarse con la emisión de un enlace al destinatario anterior | Cada enlace guarda el correo al que se mandó (`usuario_token.email`, migración 011) y solo vale si el usuario sigue teniendo ese correo; `crearEnlace()` bloquea la fila del usuario y no emite si el correo ya cambió | `prueba_enlace_*` |
+| R3 | Los límites por IP (y de ingreso) se podían superar con pedidos simultáneos: se contaba y después se anotaba | Se anota primero y después se cuenta, incluido el propio pedido; si excede, se borra lo anotado. El ingreso reserva el intento antes de probar la contraseña (`Intentos::reservarLogin`) | `prueba_limite_*`, `prueba_ingreso_*` (20 procesos a la vez) |
+| R4 | Un borrador dado de baja devolvía 410 aunque nunca se hubiera publicado | 410 solo si el historial muestra que estuvo publicado (alta publicada o un cambio que lo publicó) y que después se retiró | `prueba_borrador_*`, `prueba_publicado_*`, `prueba_importado_*` |
+
+Pruebas de regresión: `pruebas/php/` (sin dependencias; necesitan una base vacía exclusiva de pruebas y la extensión
+`pcntl` para las de concurrencia):
+
+    AIDA_PRUEBAS_DB=aida_pruebas AIDA_PRUEBAS_USER=aida AIDA_PRUEBAS_PASS=... php pruebas/php/correr.php
+
+Contra el código anterior a esta revisión fallan 9 de las 16 (en la de IP pasaban 15 de 20 pedidos simultáneos con un
+límite de 5).
+
 ## Al desplegar
 
-1. `php bin/migrar.php --simular` y después `php bin/migrar.php` (aplica la 010).
+1. `php bin/migrar.php --simular` y después `php bin/migrar.php` (aplica la 010 y la 011).
 2. Las sesiones abiertas antes del despliegue se cierran una vez (no tienen versión): hay que volver a ingresar.
+3. Los enlaces de acceso pendientes de antes de la 011 (sin correo guardado) dejan de valer: se manda uno nuevo.
 
 ## Cómo se probó
 

@@ -306,7 +306,7 @@ final class Correccion
             $nuevo = self::acceso($nuevoTxt);
             if ($nuevo === null) {
                 return ['estado' => 'error', 'nota' => "“{$nuevoTxt}” no es un acceso. Usá Público, Restringido o A revisar "
-                    . '(también VERDADERO = restringido, FALSO = público, VERLO = a revisar).'] + $p;
+                    . '(también VERDADERO o 1 = restringido, FALSO o 0 = público, VERLO = a revisar).'] + $p;
             }
             if ($nuevo === 'publico' && Texto::marcaPrivada($fila['excel_privado'])) {
                 $p['nota'] = 'La planilla lo marca PRIVADO: pasa a público solo con la confirmación aparte.';
@@ -366,8 +366,8 @@ final class Correccion
     {
         $k = str_replace(['_', '-'], ' ', Texto::clave($v));
         return match (true) {
-            in_array($k, ['publico', 'falso', 'false', 'no', 'abierto'], true) => 'publico',
-            in_array($k, ['restringido', 'verdadero', 'true', 'si', 'privado', 'x', 'a pedido'], true) => 'restringido',
+            in_array($k, ['publico', 'falso', 'false', 'no', '0', 'abierto'], true) => 'publico',
+            in_array($k, ['restringido', 'verdadero', 'true', 'si', 'privado', 'x', '1', 'a pedido'], true) => 'restringido',
             in_array($k, ['a revisar', 'revisar', 'verlo', 'sin definir'], true) => 'a_revisar',
             default => null,
         };

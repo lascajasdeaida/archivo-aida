@@ -109,6 +109,19 @@ final class Importador
             $this->hist = new Historial($this->db, $this->usuarioId, 'importacion', $this->rep->procesoId);
             $this->voc = new Vocabulario($this->db);
             $this->vocab = [];
+            // Las cajas que ya existen se bloquean todas al principio y en orden (Historial::conCajas): mientras dura la
+            // importación, el backoffice espera para cambiar su publicación o la de sus registros.
+            $numeros = [];
+            foreach ($x->sheetNames() as $hoja) {
+                if (preg_match('/^\s*Caja\s+(\d+)\b/iu', $hoja, $m) && ($soloCajas === null || in_array((int)$m[1], $soloCajas, true))) {
+                    $numeros[] = (int)$m[1];
+                }
+            }
+            if ($numeros) {
+                $st = $this->db->prepare('SELECT id FROM caja WHERE numero IN (' . implode(',', array_fill(0, count($numeros), '?')) . ')');
+                $st->execute($numeros);
+                $this->hist->bloquearCajas(array_map('intval', $st->fetchAll(\PDO::FETCH_COLUMN)));
+            }
             foreach ($x->sheetNames() as $hoja) {
                 if (!preg_match('/^\s*Caja\s+(\d+)\b/iu', $hoja, $m)) {
                     $this->rep->sumar('pestañas ignoradas');
@@ -339,7 +352,18 @@ final class Importador
     }
 
     /** @param array<string,int[]> $nomenclaturas acumulador por caja */
+    /**
+     * Cada registro se importa en su propia transacción con su caja bloqueada (Historial::conCajas): el cambio de
+     * acceso o el alta y su entrada en el historial quedan juntos y en orden con los cambios del backoffice.
+     */
     private function importarRegistro(int $cajaId, int $numCaja, int $num, array $f, array &$nomenclaturas): void
+    {
+        $this->hist->conCajas([$cajaId], function () use ($cajaId, $numCaja, $num, $f, &$nomenclaturas): void {
+            $this->importarRegistroSinCandado($cajaId, $numCaja, $num, $f, $nomenclaturas);
+        });
+    }
+
+    private function importarRegistroSinCandado(int $cajaId, int $numCaja, int $num, array $f, array &$nomenclaturas): void
     {
         $codigo = Texto::codigo($numCaja, $num);
 

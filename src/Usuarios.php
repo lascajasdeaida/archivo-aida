@@ -287,26 +287,30 @@ final class Usuarios
     /** Usa el enlace: fija la contraseña y lo marca usado. Devuelve false si ya no estaba vigente. */
     public function usarEnlace(string $valor, string $clave): bool
     {
-        $this->db->beginTransaction();
-        try {
-            $e = $this->enlaceVigente($valor);
-            if (!$e) {
-                $this->db->rollBack();
-                return false;
-            }
-            $st = $this->db->prepare('UPDATE usuario_token SET usado_en = NOW() WHERE id = ? AND usado_en IS NULL');
-            $st->execute([$e['token_id']]);
-            if ($st->rowCount() !== 1) {
-                $this->db->rollBack();
-                return false;
-            }
-            $this->cambiarClave((int)$e['usuario']['id'], $clave);
-            $this->db->commit();
-            return true;
-        } catch (\Throwable $t) {
-            $this->db->rollBack();
-            throw $t;
+        // Orden de bloqueo igual que en actualizar() y crearEnlace(): primero el usuario y después sus enlaces.
+        // El enlace se vuelve a validar con el usuario ya bloqueado (un cambio de correo, perfil o estado en curso
+        // termina antes y lo anula, o espera a que este termine).
+        $st = $this->db->prepare('SELECT usuario_id FROM usuario_token WHERE hash = ?');
+        $st->execute([hash('sha256', $valor)]);
+        $usuarioId = $st->fetchColumn();
+        if ($usuarioId === false) {
+            return false;
         }
+        return $this->enTransaccion(function () use ($valor, $clave, $usuarioId): bool {
+            $this->db->prepare('SELECT id FROM usuario WHERE id = ? FOR UPDATE')->execute([(int)$usuarioId]);
+            $st = $this->db->prepare('SELECT t.id FROM usuario_token t JOIN usuario u ON u.id = t.usuario_id
+                WHERE t.hash = ? AND t.usuario_id = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1
+                  AND t.email IS NOT NULL AND t.email = u.email
+                FOR UPDATE');
+            $st->execute([hash('sha256', $valor), (int)$usuarioId]);
+            $tokenId = $st->fetchColumn();
+            if ($tokenId === false) {
+                return false;
+            }
+            $this->db->prepare('UPDATE usuario_token SET usado_en = NOW() WHERE id = ?')->execute([(int)$tokenId]);
+            $this->cambiarClave((int)$usuarioId, $clave);
+            return true;
+        });
     }
 
     /** Cierra todas las sesiones abiertas del usuario (App::revalidarSesion compara esta versión). */

@@ -11,6 +11,9 @@ declare(strict_types=1);
  *   5. el cambio de perfil y la revocación de sesiones y enlaces van en una sola transacción;
  *   6. una ficha retirada mientras su caja estaba sin publicar responde 404 aunque la caja se publique después;
  *   7. en las pruebas de concurrencia, un error de un proceso hijo falla la prueba.
+ * Cuarta revisión (01/12/2026):
+ *   8. una baja y la publicación de la caja simultáneas no quedan invertidas en el historial (404, no 410);
+ *   9. un cambio de perfil y un restablecimiento de contraseña simultáneos no se traban entre sí.
  */
 
 use Aida\Archivos\Disco;
@@ -202,6 +205,51 @@ function prueba_cambio_de_clave_en_una_transaccion(): void
     Pruebas::igual($hash, Pruebas::db()->query("SELECT password_hash FROM usuario WHERE id = $id")->fetchColumn(), 'la clave no cambia');
 }
 
+/**
+ * Un restablecimiento de contraseña con el enlace y un cambio de perfil al mismo tiempo. Un disparador demora la
+ * marca del enlace como usado para que las dos operaciones se crucen: antes, una tomaba el enlace y después el
+ * usuario, y la otra al revés, y la base abortaba una por bloqueo mutuo.
+ */
+function prueba_restablecimiento_y_cambio_de_perfil_simultaneos_no_se_traban(): void
+{
+    $db = Pruebas::db();
+    $us = new Usuarios($db);
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $valor = $us->crearEnlace($id, 'restablecer', 'ana@ejemplo.com');
+    $db->exec('CREATE TRIGGER prueba_demora BEFORE UPDATE ON usuario_token FOR EACH ROW SET @demora = SLEEP(1)');
+    [$restablecio, $cambio] = pr3_en_paralelo([
+        [0.0, fn(\PDO $db): bool => (new Usuarios($db))->usarEnlace($valor, 'una-clave-larga-123')],
+        [0.3, function (\PDO $db) use ($id): bool {
+            (new Usuarios($db))->actualizar($id, ['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'editor', 'activo' => 1]);
+            return true;
+        }],
+    ]);
+    Pruebas::verdadero($restablecio, 'el restablecimiento se completó');
+    Pruebas::verdadero($cambio, 'el cambio de perfil se completó');
+    Pruebas::igual('editor', Pruebas::db()->query("SELECT rol FROM usuario WHERE id = $id")->fetchColumn(), 'rol nuevo');
+    Pruebas::verdadero(password_verify('una-clave-larga-123', (string)Pruebas::db()->query("SELECT password_hash FROM usuario WHERE id = $id")->fetchColumn()),
+        'contraseña nueva');
+}
+
+/** Si el cambio de perfil llega primero, anula el enlace: el restablecimiento espera y lo encuentra anulado. */
+function prueba_cambio_de_perfil_antes_que_el_restablecimiento_anula_el_enlace(): void
+{
+    $db = Pruebas::db();
+    $us = new Usuarios($db);
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $valor = $us->crearEnlace($id, 'restablecer', 'ana@ejemplo.com');
+    $db->exec('CREATE TRIGGER prueba_demora BEFORE UPDATE ON usuario_token FOR EACH ROW SET @demora = SLEEP(1)');
+    [$cambio, $restablecio] = pr3_en_paralelo([
+        [0.0, function (\PDO $db) use ($id): bool {
+            (new Usuarios($db))->actualizar($id, ['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'editor', 'activo' => 1]);
+            return true;
+        }],
+        [0.3, fn(\PDO $db): bool => (new Usuarios($db))->usarEnlace($valor, 'una-clave-larga-123')],
+    ]);
+    Pruebas::verdadero($cambio, 'el cambio de perfil se completó');
+    Pruebas::verdadero(!$restablecio, 'el enlace ya estaba anulado: no cambia la contraseña');
+}
+
 // ---------------------------------------------------------------------
 // 3 · Límites con pedidos simultáneos
 // ---------------------------------------------------------------------
@@ -254,6 +302,55 @@ function pr3_simultaneos(int $n, callable $fn): int
         throw new \RuntimeException("$errores de $n procesos terminaron con error (ver arriba): la prueba no es válida");
     }
     return $pasaron;
+}
+
+/**
+ * Lanza un proceso por operación; cada uno arranca $demora segundos después de la largada, con su propia conexión.
+ * Devuelve lo que devolvió cada operación. Si alguna termina con error (por ejemplo, abortada por un bloqueo mutuo),
+ * la prueba falla con el mensaje.
+ * @param list<array{0:float, 1:callable(\PDO):bool}> $ops
+ * @return list<bool>
+ */
+function pr3_en_paralelo(array $ops): array
+{
+    Pruebas::soltar();
+    $salida = tempnam(sys_get_temp_dir(), 'aida');
+    $largada = microtime(true) + 0.5;
+    $hijos = [];
+    foreach ($ops as $i => [$demora, $fn]) {
+        $pid = pcntl_fork();
+        if ($pid === -1) {
+            throw new \RuntimeException('No se pudo lanzar el proceso hijo.');
+        }
+        if ($pid === 0) {
+            try {
+                $db = Pruebas::conectar();
+                $db->query('SELECT 1');
+                $espera = $largada + $demora - microtime(true);
+                if ($espera > 0) {
+                    usleep((int)($espera * 1e6));
+                }
+                $codigo = $fn($db) ? 0 : 1;
+            } catch (\Throwable $t) {
+                file_put_contents($salida, "operación $i: " . $t->getMessage() . "\n", FILE_APPEND | LOCK_EX);
+                $codigo = 2;
+            }
+            exit($codigo);
+        }
+        $hijos[$i] = $pid;
+    }
+    $res = [];
+    foreach ($hijos as $i => $pid) {
+        pcntl_waitpid($pid, $estado);
+        $res[$i] = pcntl_wifexited($estado) ? pcntl_wexitstatus($estado) : -1;
+    }
+    $errores = trim((string)file_get_contents($salida));
+    unlink($salida);
+    if ($errores !== '' || in_array(-1, $res, true)) {
+        throw new \RuntimeException('Terminó con error: ' . ($errores ?: 'salida anormal de un proceso'));
+    }
+    ksort($res);
+    return array_map(fn(int $c): bool => $c === 0, array_values($res));
 }
 
 /** La ayuda de concurrencia no confunde un error de un proceso con un rechazo por cupo. */
@@ -423,6 +520,30 @@ function prueba_retirada_con_caja_sin_historial_sin_publicar_responde_404(): voi
     $h->actualizar('caja', $cajaId, ['publicada' => 1], false);
     $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
     Pruebas::igual('oculto', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'la caja arranca sin publicar según su primer cambio (404)');
+}
+
+/**
+ * Baja de una ficha y publicación de su caja al mismo tiempo. Un disparador demora el historial de la baja: antes,
+ * la publicación de la caja quedaba anotada primero aunque ocurrió después, y la ficha parecía haber sido visible.
+ */
+function prueba_baja_y_publicacion_de_caja_simultaneas_responde_404(): void
+{
+    $db = Pruebas::db();
+    $h = new Historial($db);
+    $cajaId = $h->crear('caja', ['numero' => 1, 'nombre' => 'Caja de prueba']); // sin publicar
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Prueba',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $db->exec("CREATE TRIGGER prueba_demora BEFORE INSERT ON auditoria FOR EACH ROW
+        SET @demora = IF(NEW.entidad = 'registro' AND NEW.accion = 'baja', SLEEP(1), 0)");
+    $res = pr3_en_paralelo([
+        [0.0, fn(\PDO $db): bool => (new Historial($db))->darDeBaja('registro', $id) !== null],
+        [0.3, fn(\PDO $db): bool => (new Historial($db))->actualizar('caja', $cajaId, ['publicada' => 1], false) !== null],
+    ]);
+    Pruebas::igual([true, true], $res, 'las dos operaciones se completan');
+    $orden = Pruebas::db()->query("SELECT entidad FROM auditoria WHERE accion <> 'alta' ORDER BY id")->fetchAll(\PDO::FETCH_COLUMN);
+    Pruebas::igual(['registro', 'caja'], $orden, 'el historial respeta el orden real (baja y después publicación)');
+    $sitio = new Sitio(Pruebas::db(), false, new Disco(sys_get_temp_dir()));
+    Pruebas::igual('oculto', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'nunca fue visible (404)');
 }
 
 function prueba_importado_dado_de_baja_responde_410(): void

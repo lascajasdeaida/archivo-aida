@@ -43,6 +43,19 @@ inyección de fórmulas en CSV, Host Header en recuperación, límites de las pl
 
 Contra el commit anterior (2f32bb4) fallan 6 de las 25 pruebas.
 
+### Cuarta revisión (01/12/2026)
+
+| Caso | Problema | Corrección | Prueba |
+|---|---|---|---|
+| R8 | El cambio y su entrada en el historial se escribían por separado: si coincidían la baja de una ficha y la publicación de su caja, el historial podía anotarlas al revés y `fueVisible()` daba 410 a una ficha que nunca se vio | Todo cambio de una caja o de un registro (backoffice, corrección masiva, importación y deshacer) va en una transacción con la caja bloqueada (`Historial::conCajas`): el cambio y su historial quedan juntos y dos cambios sobre la misma caja van en fila, así el orden del historial es el real. Orden de bloqueo: primero las cajas (por id) y después sus registros; las operaciones que tocan varias cajas las bloquean todas al principio | `prueba_baja_y_publicacion_de_caja_simultaneas_responde_404` |
+| R9 | Un cambio de perfil bloqueaba el usuario y después sus enlaces; el restablecimiento con enlace, al revés: la base podía abortar uno por bloqueo mutuo | `usarEnlace()` bloquea primero el usuario y vuelve a validar el enlace bajo ese bloqueo; todos los caminos usan el mismo orden (usuario → enlaces) | `prueba_restablecimiento_y_cambio_de_perfil_simultaneos_no_se_traban`, `prueba_cambio_de_perfil_antes_que_el_restablecimiento_anula_el_enlace` |
+
+Las pruebas de R8 y R9 fuerzan el cruce con disparadores que demoran un paso (`SLEEP`). Contra c13fa29 fallan las dos
+que reproducen los casos (con R9, la base aborta el restablecimiento por bloqueo mutuo).
+
+Mientras corre una importación, sus cajas quedan bloqueadas: el backoffice espera para cambiar su publicación o la de
+sus registros hasta que termine.
+
 Pruebas de regresión: `pruebas/php/` (sin dependencias; necesitan una base vacía exclusiva de pruebas y la extensión
 `pcntl` para las de concurrencia):
 

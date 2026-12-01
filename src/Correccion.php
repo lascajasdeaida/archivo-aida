@@ -424,6 +424,12 @@ final class Correccion
             }
             $pid = $this->abrirProceso($fuente);
             $h = new Historial($this->db, $this->usuarioId, 'backoffice', $pid);
+            // Todas las cajas afectadas de una vez y en orden, antes de tocar nada (Historial::conCajas)
+            $cajas = [];
+            foreach ($porDestino as $d) {
+                array_push($cajas, ...$h->cajasDe($d['entidad'], (int)$d['id'], $d['datos']));
+            }
+            $h->bloquearCajas($cajas);
             $n = ['registro' => 0, 'caja' => 0];
             foreach ($porDestino as $d) {
                 $h->actualizar($d['entidad'], $d['id'], $d['datos'], $d['bloquear']);

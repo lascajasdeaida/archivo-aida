@@ -84,6 +84,13 @@ final class Historial
     /** @param array<string,mixed> $datos */
     public function crear(string $entidad, array $datos): int
     {
+        $cajas = $entidad === 'registro' && isset($datos['caja_id']) ? [(int)$datos['caja_id']] : [];
+        return $this->conCajas($cajas, fn(): int => $this->crearSinCandado($entidad, $datos));
+    }
+
+    /** @param array<string,mixed> $datos */
+    private function crearSinCandado(string $entidad, array $datos): int
+    {
         $listas = array_intersect_key($datos, self::LISTAS);
         $campos = array_diff_key($datos, self::LISTAS);
         if ($entidad === 'registro') {
@@ -109,6 +116,14 @@ final class Historial
      * @param array<string,mixed> $datos
      */
     public function actualizar(string $entidad, int $id, array $datos, bool $bloquear = true, string $accion = 'modificacion'): ?int
+    {
+        $this->validarCampos($entidad, array_keys($datos));
+        return $this->conCajas($this->cajasDe($entidad, $id, $datos),
+            fn(): ?int => $this->actualizarSinCandado($entidad, $id, $datos, $bloquear, $accion));
+    }
+
+    /** @param array<string,mixed> $datos */
+    private function actualizarSinCandado(string $entidad, int $id, array $datos, bool $bloquear, string $accion): ?int
     {
         $this->validarCampos($entidad, array_keys($datos));
         $antes = $this->leer($entidad, $id, array_keys($datos));
@@ -143,6 +158,23 @@ final class Historial
      * @return array{ok:bool, mensaje:string, conflictos:list<string>}
      */
     public function revertir(int $idCambio, bool $forzar = false): array
+    {
+        $st = $this->db->prepare('SELECT entidad, entidad_id, cambios FROM auditoria WHERE id = ?');
+        $st->execute([$idCambio]);
+        $c = $st->fetch();
+        if (!$c) {
+            return ['ok' => false, 'mensaje' => "No existe el cambio $idCambio", 'conflictos' => []];
+        }
+        $vuelve = [];
+        foreach (json_decode((string)$c['cambios'], true) ?: [] as $campo => $par) {
+            $vuelve[$campo] = is_array($par) ? ($par[0] ?? null) : null;
+        }
+        return $this->conCajas($this->cajasDe((string)$c['entidad'], (int)$c['entidad_id'], array_intersect_key($vuelve, ['caja_id' => 1])),
+            fn(): array => $this->revertirSinCandado($idCambio, $forzar));
+    }
+
+    /** @return array{ok:bool, mensaje:string, conflictos:list<string>} */
+    private function revertirSinCandado(int $idCambio, bool $forzar): array
     {
         $st = $this->db->prepare('SELECT * FROM auditoria WHERE id = ?');
         $st->execute([$idCambio]);
@@ -225,6 +257,8 @@ final class Historial
         if ($propia) {
             $this->db->beginTransaction();
         }
+        // Todas las cajas del proceso de una vez y en orden, antes de tocar nada (ver conCajas)
+        $this->bloquearCajas($this->cajasDeProceso($procesoId));
         $conflictos = [];
         $n = 0;
         foreach ($ids as $idCambio) {
@@ -247,6 +281,94 @@ final class Historial
             $this->db->commit();
         }
         return ['ok' => true, 'mensaje' => "Se deshicieron $n cambios del proceso $procesoId", 'conflictos' => $conflictos, 'revertidos' => $n];
+    }
+
+    // ------------------------------------------------------------------
+    // Candado por caja
+    // ------------------------------------------------------------------
+
+    /**
+     * Corre $fn en una transacción (o en la que ya esté abierta) con las cajas indicadas bloqueadas.
+     *
+     * Todo lo que cambia si una ficha se ve en el sitio (publicado, baja, acceso o caja del registro; publicada o baja
+     * de la caja) pasa por acá: el cambio y su entrada en el historial quedan juntos, y dos cambios sobre la misma caja
+     * van uno después del otro. Así el orden del historial es el orden real, y Sitio::fueVisible() puede reconstruir
+     * la secuencia sin que una baja y la publicación de la caja simultáneas aparezcan invertidas.
+     *
+     * Orden de bloqueo en todo el sistema: primero las cajas (por id, de menor a mayor) y después sus registros.
+     *
+     * @template T
+     * @param list<int> $cajaIds
+     * @param callable():T $fn
+     * @return T
+     */
+    public function conCajas(array $cajaIds, callable $fn): mixed
+    {
+        $propia = !$this->db->inTransaction();
+        if ($propia) {
+            $this->db->beginTransaction();
+        }
+        try {
+            $this->bloquearCajas($cajaIds);
+            $r = $fn();
+            if ($propia) {
+                $this->db->commit();
+            }
+            return $r;
+        } catch (\Throwable $t) {
+            if ($propia && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $t;
+        }
+    }
+
+    /**
+     * Bloquea las cajas (por id, de menor a mayor) hasta el final de la transacción abierta.
+     * Para operaciones que tocan varias cajas en una sola transacción, llamarla antes con todas.
+     * @param list<int> $cajaIds
+     */
+    public function bloquearCajas(array $cajaIds): void
+    {
+        $cajaIds = array_values(array_unique(array_filter(array_map('intval', $cajaIds))));
+        if (!$cajaIds || !$this->db->inTransaction()) {
+            return;
+        }
+        sort($cajaIds);
+        $this->db->prepare('SELECT id FROM caja WHERE id IN (' . implode(',', array_fill(0, count($cajaIds), '?')) . ') ORDER BY id FOR UPDATE')
+                 ->execute($cajaIds);
+    }
+
+    /**
+     * Cajas que hay que bloquear para cambiar esta entidad: la caja misma, o la caja del registro (y la nueva si se
+     * lo mueve de caja). Otras entidades no cambian qué se ve en el sitio.
+     * @return list<int>
+     */
+    public function cajasDe(string $entidad, int $id, array $datos = []): array
+    {
+        if ($entidad === 'caja') {
+            return [$id];
+        }
+        if ($entidad !== 'registro') {
+            return [];
+        }
+        $st = $this->db->prepare('SELECT caja_id FROM registro WHERE id = ?');
+        $st->execute([$id]);
+        $cajas = [(int)$st->fetchColumn()];
+        if (isset($datos['caja_id'])) {
+            $cajas[] = (int)$datos['caja_id'];
+        }
+        return $cajas;
+    }
+
+    /** @return list<int> */
+    private function cajasDeProceso(int $procesoId): array
+    {
+        $st = $this->db->prepare("SELECT DISTINCT r.caja_id FROM auditoria a JOIN registro r ON r.id = a.entidad_id
+                WHERE a.proceso_id = ? AND a.entidad = 'registro'
+            UNION SELECT DISTINCT a.entidad_id FROM auditoria a WHERE a.proceso_id = ? AND a.entidad = 'caja'");
+        $st->execute([$procesoId, $procesoId]);
+        return array_map('intval', $st->fetchAll(\PDO::FETCH_COLUMN));
     }
 
     // ------------------------------------------------------------------

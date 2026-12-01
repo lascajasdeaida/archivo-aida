@@ -7,6 +7,10 @@ declare(strict_types=1);
  *   2. un cambio de correo no puede cruzarse con la emisión de un enlace al destinatario anterior;
  *   3. los límites por IP (y de ingreso) no se superan con pedidos simultáneos;
  *   4. un borrador que nunca se publicó y se da de baja responde 404, no 410.
+ * Tercera revisión (01/12/2026):
+ *   5. el cambio de perfil y la revocación de sesiones y enlaces van en una sola transacción;
+ *   6. una ficha retirada mientras su caja estaba sin publicar responde 404 aunque la caja se publique después;
+ *   7. en las pruebas de concurrencia, un error de un proceso hijo falla la prueba.
  */
 
 use Aida\Archivos\Disco;
@@ -120,11 +124,91 @@ function prueba_enlace_sin_correo_no_vale(): void
 }
 
 // ---------------------------------------------------------------------
+// 5 · Perfil, sesiones y enlaces en una sola transacción
+// ---------------------------------------------------------------------
+
+/** Hace fallar a la base en el medio de la operación con un disparador. */
+function pr3_falla_en(string $tabla, string $momento): void
+{
+    Pruebas::db()->exec("CREATE TRIGGER prueba_falla BEFORE $momento ON $tabla FOR EACH ROW
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'falla simulada'");
+}
+
+/** @return array{rol:string, sesion_version:int, pendientes:int} */
+function pr3_estado_usuario(int $id): array
+{
+    $db = Pruebas::db();
+    $u = $db->query("SELECT rol, sesion_version FROM usuario WHERE id = $id")->fetch();
+    $p = (int)$db->query("SELECT COUNT(*) FROM usuario_token WHERE usuario_id = $id AND usado_en IS NULL")->fetchColumn();
+    return ['rol' => $u['rol'], 'sesion_version' => (int)$u['sesion_version'], 'pendientes' => $p];
+}
+
+function prueba_cambio_de_perfil_falla_al_anular_enlaces_no_deja_nada_a_medias(): void
+{
+    $us = new Usuarios(Pruebas::db());
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $us->crearEnlace($id, 'alta', 'ana@ejemplo.com');
+    $antes = pr3_estado_usuario($id);
+    pr3_falla_en('usuario_token', 'UPDATE'); // falla después de cambiar el rol, antes de cerrar las sesiones
+    $fallo = false;
+    try {
+        $us->actualizar($id, ['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'data_entry', 'activo' => 1]);
+    } catch (\PDOException) {
+        $fallo = true;
+    }
+    Pruebas::verdadero($fallo, 'la falla simulada se propaga');
+    Pruebas::igual($antes, pr3_estado_usuario($id), 'rol, sesiones y enlaces quedan como estaban');
+    Pruebas::verdadero(!Pruebas::db()->inTransaction(), 'no queda una transacción abierta');
+}
+
+function prueba_cambio_de_perfil_falla_en_el_historial_no_deja_nada_a_medias(): void
+{
+    $us = new Usuarios(Pruebas::db());
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $us->crearEnlace($id, 'alta', 'ana@ejemplo.com');
+    $antes = pr3_estado_usuario($id);
+    pr3_falla_en('auditoria', 'INSERT'); // falla al final, después de anular enlaces y cerrar sesiones
+    try {
+        $us->actualizar($id, ['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'editor', 'activo' => 1]);
+    } catch (\PDOException) {
+    }
+    Pruebas::igual($antes, pr3_estado_usuario($id), 'rol, sesiones y enlaces quedan como estaban');
+}
+
+function prueba_cambio_de_perfil_completo(): void
+{
+    $us = new Usuarios(Pruebas::db());
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $us->crearEnlace($id, 'alta', 'ana@ejemplo.com');
+    $antes = pr3_estado_usuario($id);
+    $us->actualizar($id, ['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'editor', 'activo' => 1]);
+    Pruebas::igual(['rol' => 'editor', 'sesion_version' => $antes['sesion_version'] + 1, 'pendientes' => 0],
+        pr3_estado_usuario($id), 'rol nuevo, sesiones cerradas y enlaces anulados');
+}
+
+function prueba_cambio_de_clave_en_una_transaccion(): void
+{
+    $us = new Usuarios(Pruebas::db());
+    $id = $us->crear(['email' => 'ana@ejemplo.com', 'nombre' => 'Ana', 'rol' => 'admin', 'activo' => 1]);
+    $us->crearEnlace($id, 'alta', 'ana@ejemplo.com');
+    $hash = Pruebas::db()->query("SELECT password_hash FROM usuario WHERE id = $id")->fetchColumn();
+    $antes = pr3_estado_usuario($id);
+    pr3_falla_en('auditoria', 'INSERT');
+    try {
+        $us->cambiarClave($id, 'una-clave-larga-123');
+    } catch (\PDOException) {
+    }
+    Pruebas::igual($antes, pr3_estado_usuario($id), 'sesiones y enlaces quedan como estaban');
+    Pruebas::igual($hash, Pruebas::db()->query("SELECT password_hash FROM usuario WHERE id = $id")->fetchColumn(), 'la clave no cambia');
+}
+
+// ---------------------------------------------------------------------
 // 3 · Límites con pedidos simultáneos
 // ---------------------------------------------------------------------
 
 /**
  * Lanza $n procesos que arrancan a la vez y corren $fn con su propia conexión. Devuelve cuántos devolvieron true.
+ * Si algún proceso falla (excepción, error fatal o señal), la prueba falla: no cuenta como un rechazo por cupo.
  * @param callable(\PDO):bool $fn
  */
 function pr3_simultaneos(int $n, callable $fn): int
@@ -137,28 +221,55 @@ function pr3_simultaneos(int $n, callable $fn): int
     $hijos = [];
     for ($i = 0; $i < $n; $i++) {
         $pid = pcntl_fork();
+        if ($pid === -1) {
+            throw new \RuntimeException('No se pudo lanzar el proceso hijo.');
+        }
         if ($pid === 0) {
+            // 0 = pasó, 1 = rechazado por cupo, 2 = error
             try {
                 $db = Pruebas::conectar();
                 $db->query('SELECT 1');
                 time_nanosleep(0, max(0, (int)(($largada - microtime(true)) * 1e9)));
-                $ok = $fn($db);
+                $codigo = $fn($db) ? 0 : 1;
             } catch (\Throwable $t) {
                 fwrite(STDERR, '        (proceso hijo) ' . $t->getMessage() . "\n");
-                $ok = false;
+                $codigo = 2;
             }
-            exit($ok ? 0 : 1);
+            exit($codigo);
         }
         $hijos[] = $pid;
     }
     $pasaron = 0;
+    $errores = 0;
     foreach ($hijos as $pid) {
         pcntl_waitpid($pid, $estado);
-        if (pcntl_wifexited($estado) && pcntl_wexitstatus($estado) === 0) {
-            $pasaron++;
-        }
+        $codigo = pcntl_wifexited($estado) ? pcntl_wexitstatus($estado) : -1;
+        match ($codigo) {
+            0 => $pasaron++,
+            1 => null,
+            default => $errores++,
+        };
+    }
+    if ($errores) {
+        throw new \RuntimeException("$errores de $n procesos terminaron con error (ver arriba): la prueba no es válida");
     }
     return $pasaron;
+}
+
+/** La ayuda de concurrencia no confunde un error de un proceso con un rechazo por cupo. */
+function prueba_concurrencia_un_error_falla_la_prueba(): void
+{
+    $fallo = null;
+    try {
+        pr3_simultaneos(3, function (\PDO $db): bool {
+            throw new \RuntimeException('error simulado');
+        });
+    } catch (\RuntimeException $e) {
+        $fallo = $e->getMessage();
+    }
+    Pruebas::verdadero($fallo !== null && str_contains($fallo, '3 de 3'), 'un error en los procesos hijos tiene que fallar la prueba');
+    Pruebas::igual(3, pr3_simultaneos(3, fn(\PDO $db): bool => true), 'los procesos sin error se cuentan normalmente');
+    Pruebas::igual(0, pr3_simultaneos(3, fn(\PDO $db): bool => false), 'los rechazos no son errores');
 }
 
 function prueba_limite_por_ip_con_pedidos_simultaneos(): void
@@ -254,6 +365,64 @@ function prueba_borrador_publicado_y_despublicado_responde_410(): void
     $h->actualizar('registro', $id, ['publicado' => 1]);
     $h->actualizar('registro', $id, ['publicado' => 0]);
     Pruebas::igual('retirado', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'estuvo publicado y se despublicó (410)');
+}
+
+/** Ficha publicada en una caja todavía sin publicar; se da de baja y después se publica la caja: nunca fue visible. */
+function prueba_retirada_con_caja_sin_publicar_responde_404(): void
+{
+    $db = Pruebas::db();
+    $h = new Historial($db);
+    $cajaId = $h->crear('caja', ['numero' => 1, 'nombre' => 'Caja de prueba']); // nace sin publicar
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Prueba',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $h->darDeBaja('registro', $id);
+    $h->actualizar('caja', $cajaId, ['publicada' => 1], false);
+    $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
+    Pruebas::igual('oculto', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'dada de baja con la caja sin publicar (404)');
+}
+
+/** Lo mismo, despublicándola en vez de darla de baja. */
+function prueba_despublicada_con_caja_sin_publicar_responde_404(): void
+{
+    $db = Pruebas::db();
+    $h = new Historial($db);
+    $cajaId = $h->crear('caja', ['numero' => 1, 'nombre' => 'Caja de prueba']);
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Prueba',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $h->actualizar('registro', $id, ['publicado' => 0]);
+    $h->actualizar('caja', $cajaId, ['publicada' => 1], false);
+    $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
+    Pruebas::igual('oculto', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'despublicada con la caja sin publicar (404)');
+}
+
+/** Caja publicada, ficha visible; la caja se despublica, la ficha se da de baja y la caja vuelve a publicarse: sí fue visible. */
+function prueba_retirada_que_fue_visible_antes_de_despublicar_la_caja_responde_410(): void
+{
+    $db = Pruebas::db();
+    $h = new Historial($db);
+    $cajaId = $h->crear('caja', ['numero' => 1, 'nombre' => 'Caja de prueba', 'publicada' => 1]);
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Prueba',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $h->actualizar('caja', $cajaId, ['publicada' => 0], false);
+    $h->darDeBaja('registro', $id);
+    $h->actualizar('caja', $cajaId, ['publicada' => 1], false);
+    $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
+    Pruebas::igual('retirado', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'fue visible y se retiró (410)');
+}
+
+/** Caja sin historial (anterior al historial) que estaba sin publicar cuando se retiró la ficha. */
+function prueba_retirada_con_caja_sin_historial_sin_publicar_responde_404(): void
+{
+    $db = Pruebas::db();
+    $db->exec("INSERT INTO caja (numero, nombre, publicada) VALUES (1, 'Caja de prueba', 0)");
+    $cajaId = (int)$db->lastInsertId();
+    $h = new Historial($db);
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Prueba',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $h->darDeBaja('registro', $id);
+    $h->actualizar('caja', $cajaId, ['publicada' => 1], false);
+    $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
+    Pruebas::igual('oculto', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'la caja arranca sin publicar según su primer cambio (404)');
 }
 
 function prueba_importado_dado_de_baja_responde_410(): void

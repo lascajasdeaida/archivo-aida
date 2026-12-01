@@ -33,6 +33,16 @@ inyección de fórmulas en CSV, Host Header en recuperación, límites de las pl
 | R3 | Los límites por IP (y de ingreso) se podían superar con pedidos simultáneos: se contaba y después se anotaba | Se anota primero y después se cuenta, incluido el propio pedido; si excede, se borra lo anotado. El ingreso reserva el intento antes de probar la contraseña (`Intentos::reservarLogin`) | `prueba_limite_*`, `prueba_ingreso_*` (20 procesos a la vez) |
 | R4 | Un borrador dado de baja devolvía 410 aunque nunca se hubiera publicado | 410 solo si el historial muestra que estuvo publicado (alta publicada o un cambio que lo publicó) y que después se retiró | `prueba_borrador_*`, `prueba_publicado_*`, `prueba_importado_*` |
 
+### Tercera revisión (01/12/2026)
+
+| Caso | Problema | Corrección | Prueba |
+|---|---|---|---|
+| R5 | El cambio de perfil, correo o estado y la revocación de sesiones y enlaces iban en pasos sueltos: un error intermedio podía dejar una sesión abierta con el rol anterior | `Usuarios::actualizar()` y `cambiarClave()` corren todo (cambio, anulación de enlaces, cierre de sesiones e historial) en una sola transacción, con la fila del usuario bloqueada | `prueba_cambio_de_perfil_*`, `prueba_cambio_de_clave_*` (fallas simuladas con disparadores) |
+| R6 | Una ficha retirada mientras su caja seguía sin publicar respondía 410 si la caja se publicaba después, aunque nunca fue visible | `Sitio::fueVisible()` reconstruye en orden los cambios del registro y de su caja: 410 solo si hubo un momento en que la ficha y la caja estaban publicadas a la vez | `prueba_retirada_*`, `prueba_despublicada_*` |
+| R7 | En las pruebas de concurrencia, una excepción de un proceso hijo contaba como un rechazo por cupo | Cada proceso sale con 0 (pasó), 1 (rechazado) o 2 (error); cualquier error o salida anormal hace fallar la prueba | `prueba_concurrencia_un_error_falla_la_prueba` |
+
+Contra el commit anterior (2f32bb4) fallan 6 de las 25 pruebas.
+
 Pruebas de regresión: `pruebas/php/` (sin dependencias; necesitan una base vacía exclusiva de pruebas y la extensión
 `pcntl` para las de concurrencia):
 

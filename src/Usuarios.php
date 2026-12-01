@@ -115,22 +115,56 @@ final class Usuarios
     }
 
     /** @param array{email:string,nombre:string,rol:string,activo:int} $d */
+    /**
+     * Cambia los datos del usuario. Todo va en una sola transacción: el cambio de perfil, correo o estado, la anulación
+     * de enlaces, el cierre de sesiones y el historial. Si algo falla en el medio, no queda nada a medias (por ejemplo,
+     * un rol nuevo con las sesiones del rol anterior abiertas).
+     */
     public function actualizar(int $id, array $d): void
     {
-        $antes = $this->buscar($id);
-        if (!$antes) {
-            throw new \RuntimeException('Usuario inexistente.');
+        $this->enTransaccion(function () use ($id, $d): void {
+            // Bloquea la fila: dos cambios simultáneos del mismo usuario no se pisan
+            $st = $this->db->prepare('SELECT * FROM usuario WHERE id = ? FOR UPDATE');
+            $st->execute([$id]);
+            $antes = $st->fetch();
+            if (!$antes) {
+                throw new \RuntimeException('Usuario inexistente.');
+            }
+            $this->db->prepare('UPDATE usuario SET email = ?, nombre = ?, rol = ?, activo = ? WHERE id = ?')
+                     ->execute([$d['email'], $d['nombre'] ?: null, $d['rol'], $d['activo'], $id]);
+            // Si cambia el correo, el perfil o el estado, los enlaces pendientes (pueden estar en manos del destinatario
+            // anterior) se anulan y las sesiones abiertas se cierran.
+            if ($antes['email'] !== $d['email'] || $antes['rol'] !== $d['rol'] || (int)$antes['activo'] !== (int)$d['activo']) {
+                $this->anularEnlaces($id);
+                $this->cerrarSesiones($id);
+            }
+            $accion = (int)$antes['activo'] === 1 && !$d['activo'] ? 'baja' : ((int)$antes['activo'] === 0 && $d['activo'] ? 'restauracion' : 'modificacion');
+            $this->historial()->registrar('usuario', $id, $accion, self::publicos($antes), self::publicos($d));
+        });
+    }
+
+    /**
+     * Corre $fn dentro de una transacción (o de la que ya esté abierta, que la confirma o la revierte quien la abrió).
+     * @template T
+     * @param callable():T $fn
+     * @return T
+     */
+    private function enTransaccion(callable $fn): mixed
+    {
+        if ($this->db->inTransaction()) {
+            return $fn();
         }
-        $this->db->prepare('UPDATE usuario SET email = ?, nombre = ?, rol = ?, activo = ? WHERE id = ?')
-                 ->execute([$d['email'], $d['nombre'] ?: null, $d['rol'], $d['activo'], $id]);
-        // Si cambia el correo, el perfil o el estado, los enlaces pendientes (pueden estar en manos del destinatario
-        // anterior) se anulan y las sesiones abiertas se cierran.
-        if ($antes['email'] !== $d['email'] || $antes['rol'] !== $d['rol'] || (int)$antes['activo'] !== (int)$d['activo']) {
-            $this->anularEnlaces($id);
-            $this->cerrarSesiones($id);
+        $this->db->beginTransaction();
+        try {
+            $r = $fn();
+            $this->db->commit();
+            return $r;
+        } catch (\Throwable $t) {
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $t;
         }
-        $accion = (int)$antes['activo'] === 1 && !$d['activo'] ? 'baja' : ((int)$antes['activo'] === 0 && $d['activo'] ? 'restauracion' : 'modificacion');
-        $this->historial()->registrar('usuario', $id, $accion, self::publicos($antes), self::publicos($d));
     }
 
     // ------------------------------------------------------------------
@@ -155,12 +189,16 @@ final class Usuarios
         return null;
     }
 
+    /** Cambia la contraseña, cierra las sesiones y anula los enlaces, en una sola transacción. */
     public function cambiarClave(int $id, string $clave): void
     {
-        $this->db->prepare('UPDATE usuario SET password_hash = ?, clave_cambiada_en = NOW(), sesion_version = sesion_version + 1 WHERE id = ?')
-                 ->execute([password_hash($clave, PASSWORD_DEFAULT), $id]);
-        $this->anularEnlaces($id);
-        $this->historial()->registrar('usuario', $id, 'modificacion', ['clave' => 'anterior'], ['clave' => 'cambiada']);
+        $hash = password_hash($clave, PASSWORD_DEFAULT);
+        $this->enTransaccion(function () use ($id, $hash): void {
+            $this->db->prepare('UPDATE usuario SET password_hash = ?, clave_cambiada_en = NOW(), sesion_version = sesion_version + 1 WHERE id = ?')
+                     ->execute([$hash, $id]);
+            $this->anularEnlaces($id);
+            $this->historial()->registrar('usuario', $id, 'modificacion', ['clave' => 'anterior'], ['clave' => 'cambiada']);
+        });
     }
 
     public function registrarIngreso(int $id): void
@@ -172,7 +210,6 @@ final class Usuarios
     // Enlaces de acceso
     // ------------------------------------------------------------------
 
-    /** Crea un enlace nuevo (anula los anteriores) y devuelve el valor que va en la URL. */
     /**
      * Crea un enlace para mandar a $email (el correo del usuario en el momento en que se leyó). Devuelve null si el
      * usuario ya no tiene ese correo o no está activo: en ese caso no se emite nada.

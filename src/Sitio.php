@@ -415,8 +415,9 @@ final class Sitio
     }
 
     /**
-     * Estado de un código en el sitio: 'visible', 'oculto' (existe pero no se muestra: baja, no publicado, caja sin
-     * publicar o “a revisar”) o null (no existe). Con la caja, si está publicada, para el enlace de la página 410.
+     * Estado de un código en el sitio: 'visible', 'retirado' (estuvo a la vista y se despublicó o se dio de baja: 410),
+     * 'oculto' (existe pero nunca se mostró: borrador, caja sin publicar o “a revisar”; el sitio responde 404 como si
+     * no existiera) o null (no existe). Con la caja, si está publicada, para el enlace de la página 410.
      * @return array{estado:string, caja:?array}|null
      */
     public function estadoCodigo(string $codigo): ?array
@@ -425,7 +426,7 @@ final class Sitio
         if ($p === null || $p[2] !== 0) {
             return null;
         }
-        $st = $this->db->prepare('SELECT r.eliminado_en, r.publicado, r.acceso, r.excel_privado, c.id caja_id, c.numero caja_numero, c.nombre caja_nombre,
+        $st = $this->db->prepare('SELECT r.id, r.eliminado_en, r.publicado, r.acceso, r.excel_privado, c.id caja_id, c.numero caja_numero, c.nombre caja_nombre,
                 c.publicada caja_publicada, c.eliminado_en caja_baja
             FROM registro r JOIN caja c ON c.id = r.caja_id WHERE c.numero = ? AND r.numero = ?');
         $st->execute([$p[0], $p[1]]);
@@ -434,10 +435,115 @@ final class Sitio
             return null;
         }
         $cajaVisible = $r['caja_baja'] === null && (int)$r['caja_publicada'];
+        $oculto = (bool)self::motivosRegistro($r);
+        // “Retirado” (410) solo si estuvo a la vista y se sacó: caja publicada, no está a revisar, alguna vez fue
+        // visible en el sitio y alguien lo despublicó o le dio de baja. Un borrador (aunque después se dé de baja), una
+        // ficha retirada mientras su caja seguía sin publicar, algo a revisar o una caja nunca publicada responden como
+        // inexistentes (404), para no revelar qué códigos existen.
+        $retirado = $oculto && $cajaVisible && $r['acceso'] !== 'a_revisar'
+            && ($r['eliminado_en'] !== null || !(int)$r['publicado'])
+            && $this->fueVisible($r);
+        if ($retirado) {
+            // y hay constancia de que alguien lo sacó (despublicar o baja), no un valor cargado a mano en la base
+            $au = $this->db->prepare("SELECT 1 FROM auditoria WHERE entidad = 'registro' AND entidad_id = ?
+                AND (JSON_CONTAINS_PATH(cambios, 'one', '$.publicado', '$.eliminado_en')) AND accion <> 'alta' LIMIT 1");
+            $au->execute([(int)$r['id']]);
+            $retirado = (bool)$au->fetchColumn();
+        }
         return [
-            'estado' => self::motivosRegistro($r) ? 'oculto' : 'visible',
+            'estado' => $oculto ? ($retirado ? 'retirado' : 'oculto') : 'visible',
             'caja' => $cajaVisible ? ['id' => (int)$r['caja_id'], 'numero' => (int)$r['caja_numero'], 'nombre' => $r['caja_nombre']] : null,
         ];
+    }
+
+    /** Campos que deciden si una ficha se ve en el sitio, con el valor que toman en un alta que no los anota. */
+    private const CAMPOS_VISIBILIDAD = [
+        'registro' => ['publicado' => 1, 'eliminado_en' => null, 'acceso' => 'publico'],
+        'caja' => ['publicada' => 0, 'eliminado_en' => null],
+    ];
+
+    /**
+     * ¿La ficha fue visible en el sitio en algún momento? Se reconstruye desde el historial, mezclando en orden los
+     * cambios del registro y los de su caja: tuvo que haber un momento en que, a la vez, el registro estaba publicado,
+     * sin baja y no «a revisar», y la caja estaba publicada y sin baja. Así no cuenta un borrador dado de baja ni una
+     * ficha retirada mientras su caja seguía sin publicar (aunque la caja se publique después).
+     *
+     * Valores de partida: si la entidad tiene alta en el historial, no existe antes del alta y el alta fija los valores
+     * (los que no anota toman el valor por defecto de la columna). Si no tiene alta (datos anteriores al historial),
+     * cada campo arranca en el valor «antes» de su primer cambio, o en el actual si nunca cambió.
+     *
+     * @param array $r fila de estadoCodigo(): id, publicado, eliminado_en, acceso, caja_id, caja_publicada, caja_baja
+     */
+    private function fueVisible(array $r): bool
+    {
+        $ids = ['registro' => (int)$r['id'], 'caja' => (int)$r['caja_id']];
+        $actual = [
+            'registro' => ['publicado' => (int)$r['publicado'], 'eliminado_en' => $r['eliminado_en'], 'acceso' => $r['acceso']],
+            'caja' => ['publicada' => (int)$r['caja_publicada'], 'eliminado_en' => $r['caja_baja']],
+        ];
+        $st = $this->db->prepare("SELECT entidad, accion, cambios FROM auditoria
+            WHERE (entidad = 'registro' AND entidad_id = ?) OR (entidad = 'caja' AND entidad_id = ?) ORDER BY id");
+        $st->execute([$ids['registro'], $ids['caja']]);
+        $eventos = [];
+        foreach ($st->fetchAll(\PDO::FETCH_ASSOC) as $a) {
+            $eventos[] = [$a['entidad'], $a['accion'], json_decode((string)$a['cambios'], true) ?: []];
+        }
+
+        // Estado de partida
+        $estado = [];
+        $existe = [];
+        foreach (self::CAMPOS_VISIBILIDAD as $ent => $campos) {
+            $existe[$ent] = true;
+            foreach ($campos as $campo => $_) {
+                $estado[$ent][$campo] = $actual[$ent][$campo];
+            }
+            $vistos = [];
+            foreach ($eventos as [$e, $accion, $c]) {
+                if ($e !== $ent) {
+                    continue;
+                }
+                if ($accion === 'alta') {
+                    $existe[$ent] = false;
+                    break;
+                }
+                foreach ($c as $campo => $par) {
+                    if (array_key_exists($campo, $campos) && !isset($vistos[$campo])) {
+                        $vistos[$campo] = true;
+                        $estado[$ent][$campo] = $par[0] ?? null;
+                    }
+                }
+            }
+        }
+
+        // Por referencia: el estado cambia en cada vuelta del recorrido
+        $visible = static function () use (&$existe, &$estado): bool {
+            return $existe['registro'] && $existe['caja']
+                && (int)$estado['registro']['publicado'] === 1 && $estado['registro']['eliminado_en'] === null
+                && $estado['registro']['acceso'] !== 'a_revisar'
+                && (int)$estado['caja']['publicada'] === 1 && $estado['caja']['eliminado_en'] === null;
+        };
+
+        if ($visible()) {
+            return true;
+        }
+        foreach ($eventos as [$ent, $accion, $c]) {
+            if ($accion === 'alta') {
+                $existe[$ent] = true;
+                foreach (self::CAMPOS_VISIBILIDAD[$ent] as $campo => $defecto) {
+                    $estado[$ent][$campo] = array_key_exists($campo, $c) ? ($c[$campo][1] ?? null) : $defecto;
+                }
+            } else {
+                foreach ($c as $campo => $par) {
+                    if (array_key_exists($campo, self::CAMPOS_VISIBILIDAD[$ent])) {
+                        $estado[$ent][$campo] = $par[1] ?? null;
+                    }
+                }
+            }
+            if ($visible()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

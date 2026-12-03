@@ -306,9 +306,9 @@ final class Correccion
             $nuevo = self::acceso($nuevoTxt);
             if ($nuevo === null) {
                 return ['estado' => 'error', 'nota' => "“{$nuevoTxt}” no es un acceso. Usá Público, Restringido o A revisar "
-                    . '(también VERDADERO = restringido, FALSO = público, VERLO = a revisar).'] + $p;
+                    . '(también VERDADERO o 1 = restringido, FALSO o 0 = público, VERLO = a revisar).'] + $p;
             }
-            if ($nuevo === 'publico' && $fila['excel_privado'] === 'VERDADERO') {
+            if ($nuevo === 'publico' && Texto::marcaPrivada($fila['excel_privado'])) {
                 $p['nota'] = 'La planilla lo marca PRIVADO: pasa a público solo con la confirmación aparte.';
                 $p['privado_publico'] = true;
             }
@@ -366,8 +366,8 @@ final class Correccion
     {
         $k = str_replace(['_', '-'], ' ', Texto::clave($v));
         return match (true) {
-            in_array($k, ['publico', 'falso', 'false', 'no', 'abierto'], true) => 'publico',
-            in_array($k, ['restringido', 'verdadero', 'true', 'si', 'privado', 'x', 'a pedido'], true) => 'restringido',
+            in_array($k, ['publico', 'falso', 'false', 'no', '0', 'abierto'], true) => 'publico',
+            in_array($k, ['restringido', 'verdadero', 'true', 'si', 'privado', 'x', '1', 'a pedido'], true) => 'restringido',
             in_array($k, ['a revisar', 'revisar', 'verlo', 'sin definir'], true) => 'a_revisar',
             default => null,
         };
@@ -393,15 +393,28 @@ final class Correccion
      */
     public function aplicar(array $filas, string $fuente, ?string $firma = null, bool $confirmaPrivados = false): array
     {
-        $propia = !$this->db->inTransaction();
-        if ($propia) {
-            $this->db->beginTransaction();
+        // La planilla tiene que ver la base tal como está cuando consigue el bloqueo de sus cajas, no como estaba antes de
+        // esperarlo. Por eso: (1) se averigua qué cajas toca con una lectura previa, fuera de la transacción; (2) se abre
+        // la transacción y lo primero que se hace es bloquearlas (lectura con bloqueo: no fija la foto de REPEATABLE
+        // READ); (3) recién ahí se recalcula el plan, cuya primera lectura toma la foto ya con las ediciones que se
+        // confirmaron durante la espera, y se compara la firma con la de la vista previa.
+        if ($this->db->inTransaction()) {
+            throw new \LogicException('Correccion::aplicar() abre su propia transacción: no se puede llamar dentro de otra.');
         }
+        $h0 = new Historial($this->db, $this->usuarioId);
+        $cajas = $this->cajasDelPlan($this->plan($filas), $h0);
+
+        $this->db->beginTransaction();
         try {
+            $h0->bloquearCajas($cajas);
             $plan = $this->plan($filas);
             if ($firma !== null && !hash_equals($firma, $plan['firma'])) {
                 throw new \RuntimeException('La base cambió desde la vista previa (alguien editó alguno de estos datos). '
                     . 'Volvé a subir el archivo para ver la vista previa actualizada.');
+            }
+            // Sin vista previa: si el plan ahora toca una caja que no se bloqueó, se corta (la base cambió en el medio)
+            if (array_diff($this->cajasDelPlan($plan, $h0), $cajas)) {
+                throw new \RuntimeException('La base cambió mientras se preparaba la corrección. Volvé a intentarlo.');
             }
             $porDestino = [];
             $omitidas = 0;
@@ -440,17 +453,34 @@ final class Correccion
                 'con error (no se aplicaron)' => $plan['cuentas']['error'],
             ]);
             $this->cerrarProceso($pid, $resumen);
-            if ($propia) {
-                $this->db->commit();
-            }
+            $this->db->commit();
             return ['proceso' => $pid, 'aplicadas' => $plan['cuentas']['aplicar'] - $omitidas, 'registros' => $n['registro'], 'cajas' => $n['caja'],
                     'omitidas_privado' => $omitidas, 'cuentas' => $plan['cuentas']];
         } catch (\Throwable $e) {
-            if ($propia && $this->db->inTransaction()) {
+            if ($this->db->inTransaction()) {
                 $this->db->rollBack();
             }
             throw $e;
         }
+    }
+
+    /**
+     * Cajas que toca un plan: las de todas las filas con destino (no solo las que se aplican), para que un cambio de
+     * estado de una fila durante la espera no deje afuera su caja. Incluye la caja nueva si una fila mueve un registro.
+     * @return list<int>
+     */
+    private function cajasDelPlan(array $plan, Historial $h): array
+    {
+        $cajas = [];
+        foreach ($plan['filas'] as $p) {
+            if ($p['entidad'] !== null && $p['id'] !== null) {
+                array_push($cajas, ...$h->cajasDe($p['entidad'], (int)$p['id'],
+                    $p['campo'] === 'caja_id' ? ['caja_id' => $p['nuevo']] : []));
+            }
+        }
+        $cajas = array_values(array_unique(array_filter($cajas)));
+        sort($cajas);
+        return $cajas;
     }
 
     public function abrirProceso(string $fuente): int

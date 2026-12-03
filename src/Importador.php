@@ -13,8 +13,8 @@ namespace Aida;
  *    (en algunas pestañas el encabezado está invertido respecto de los datos).
  *  - La clave del registro es caja + n.º de registro → C{caja}R{registro}. La columna de nomenclatura
  *    del Excel solo se usa como control cruzado.
- *  - Acceso: “Nivel de Acceso” si dice Público/Restringido; si no, PRIVADO = VERDADERO → restringido,
- *    “VERLO” → a_revisar; en cualquier otro caso, público.
+ *  - Acceso: “Nivel de Acceso” si dice Público/Restringido; si no, PRIVADO = VERDADERO/sí/x/privado/1 → restringido,
+ *    vacío, FALSO o 0 → público; “VERLO” o cualquier otro texto o número → a_revisar (estado seguro).
  *  - Es incremental: crea lo nuevo, actualiza lo que cambió y respeta los campos bloqueados
  *    (editados a mano en el backoffice). Nunca borra registros.
  *  - El estado “digitalizado” no lo toca: lo define el escaneo de carpetas.
@@ -109,6 +109,19 @@ final class Importador
             $this->hist = new Historial($this->db, $this->usuarioId, 'importacion', $this->rep->procesoId);
             $this->voc = new Vocabulario($this->db);
             $this->vocab = [];
+            // Las cajas que ya existen se bloquean todas al principio y en orden (Historial::conCajas): mientras dura la
+            // importación, el backoffice espera para cambiar su publicación o la de sus registros.
+            $numeros = [];
+            foreach ($x->sheetNames() as $hoja) {
+                if (preg_match('/^\s*Caja\s+(\d+)\b/iu', $hoja, $m) && ($soloCajas === null || in_array((int)$m[1], $soloCajas, true))) {
+                    $numeros[] = (int)$m[1];
+                }
+            }
+            if ($numeros) {
+                $st = $this->db->prepare('SELECT id FROM caja WHERE numero IN (' . implode(',', array_fill(0, count($numeros), '?')) . ')');
+                $st->execute($numeros);
+                $this->hist->bloquearCajas(array_map('intval', $st->fetchAll(\PDO::FETCH_COLUMN)));
+            }
             foreach ($x->sheetNames() as $hoja) {
                 if (!preg_match('/^\s*Caja\s+(\d+)\b/iu', $hoja, $m)) {
                     $this->rep->sumar('pestañas ignoradas');
@@ -339,7 +352,18 @@ final class Importador
     }
 
     /** @param array<string,int[]> $nomenclaturas acumulador por caja */
+    /**
+     * Cada registro se importa en su propia transacción con su caja bloqueada (Historial::conCajas): el cambio de
+     * acceso o el alta y su entrada en el historial quedan juntos y en orden con los cambios del backoffice.
+     */
     private function importarRegistro(int $cajaId, int $numCaja, int $num, array $f, array &$nomenclaturas): void
+    {
+        $this->hist->conCajas([$cajaId], function () use ($cajaId, $numCaja, $num, $f, &$nomenclaturas): void {
+            $this->importarRegistroSinCandado($cajaId, $numCaja, $num, $f, $nomenclaturas);
+        });
+    }
+
+    private function importarRegistroSinCandado(int $cajaId, int $numCaja, int $num, array $f, array &$nomenclaturas): void
     {
         $codigo = Texto::codigo($numCaja, $num);
 
@@ -562,17 +586,23 @@ final class Importador
         if ($priv === true) {
             return ['restringido', $privTxt];
         }
-        if (is_string($priv) && $privTxt !== null) {
+        // Texto o número (una celda con 1/0 llega como int o float): todo pasa por las mismas reglas.
+        // Un valor que no sea vacío ni falso nunca cae en público (docs/decisiones.md, Acceso).
+        if ((is_string($priv) || is_int($priv) || is_float($priv)) && $privTxt !== null) {
             $k = Texto::clave($privTxt);
-            if (in_array($k, ['verdadero', 'true', 'si', 'privado', 'x'], true)) {
+            if (in_array($k, ['verdadero', 'true', 'si', 'privado', 'x', '1'], true)) {
                 return ['restringido', $privTxt];
             }
             if ($k === 'verlo') {
                 $this->rep->incidencia('aviso', 'ACCESO_A_REVISAR', $caja, $num, 'PRIVADO dice “VERLO”');
                 return ['a_revisar', $privTxt];
             }
-            $this->rep->incidencia('aviso', 'PRIVADO_CON_TEXTO', $caja, $num,
-                'La columna PRIVADO tiene texto que no es un valor de acceso: “' . mb_substr($privTxt, 0, 60) . '…”; se tomó como público');
+            if (!in_array($k, ['falso', 'false', 'no', '0', ''], true)) {
+                // Valor desconocido: estado seguro, que lo decida el equipo editorial
+                $this->rep->incidencia('aviso', 'PRIVADO_CON_TEXTO', $caja, $num,
+                    'La columna PRIVADO tiene texto que no es un valor de acceso: “' . mb_substr($privTxt, 0, 60) . '…”; quedó a revisar');
+                return ['a_revisar', $privTxt];
+            }
         }
         return ['publico', $privTxt];
     }

@@ -7,7 +7,9 @@ namespace Aida;
  * Usuarios del backoffice: alta, edición, baja (desactivar; no se borra nada), contraseñas y enlaces de acceso.
  *
  * Enlaces de acceso: un valor al azar de 32 bytes que viaja solo en el enlace. En la base queda su hash SHA-256,
- * el vencimiento y si ya se usó. Generar uno nuevo anula los anteriores sin usar del mismo usuario.
+ * el vencimiento, si ya se usó y el correo al que se mandó. Generar uno nuevo anula los anteriores sin usar del mismo usuario.
+ * Un enlace solo vale si el usuario sigue teniendo el correo con que se emitió: si el correo cambia mientras se está
+ * emitiendo uno, el que llega al destinatario anterior no sirve aunque se haya creado después de anular los pendientes.
  * Todos los cambios de datos (no de contraseña) quedan en el historial.
  */
 final class Usuarios
@@ -113,19 +115,56 @@ final class Usuarios
     }
 
     /** @param array{email:string,nombre:string,rol:string,activo:int} $d */
+    /**
+     * Cambia los datos del usuario. Todo va en una sola transacción: el cambio de perfil, correo o estado, la anulación
+     * de enlaces, el cierre de sesiones y el historial. Si algo falla en el medio, no queda nada a medias (por ejemplo,
+     * un rol nuevo con las sesiones del rol anterior abiertas).
+     */
     public function actualizar(int $id, array $d): void
     {
-        $antes = $this->buscar($id);
-        if (!$antes) {
-            throw new \RuntimeException('Usuario inexistente.');
+        $this->enTransaccion(function () use ($id, $d): void {
+            // Bloquea la fila: dos cambios simultáneos del mismo usuario no se pisan
+            $st = $this->db->prepare('SELECT * FROM usuario WHERE id = ? FOR UPDATE');
+            $st->execute([$id]);
+            $antes = $st->fetch();
+            if (!$antes) {
+                throw new \RuntimeException('Usuario inexistente.');
+            }
+            $this->db->prepare('UPDATE usuario SET email = ?, nombre = ?, rol = ?, activo = ? WHERE id = ?')
+                     ->execute([$d['email'], $d['nombre'] ?: null, $d['rol'], $d['activo'], $id]);
+            // Si cambia el correo, el perfil o el estado, los enlaces pendientes (pueden estar en manos del destinatario
+            // anterior) se anulan y las sesiones abiertas se cierran.
+            if ($antes['email'] !== $d['email'] || $antes['rol'] !== $d['rol'] || (int)$antes['activo'] !== (int)$d['activo']) {
+                $this->anularEnlaces($id);
+                $this->cerrarSesiones($id);
+            }
+            $accion = (int)$antes['activo'] === 1 && !$d['activo'] ? 'baja' : ((int)$antes['activo'] === 0 && $d['activo'] ? 'restauracion' : 'modificacion');
+            $this->historial()->registrar('usuario', $id, $accion, self::publicos($antes), self::publicos($d));
+        });
+    }
+
+    /**
+     * Corre $fn dentro de una transacción (o de la que ya esté abierta, que la confirma o la revierte quien la abrió).
+     * @template T
+     * @param callable():T $fn
+     * @return T
+     */
+    private function enTransaccion(callable $fn): mixed
+    {
+        if ($this->db->inTransaction()) {
+            return $fn();
         }
-        $this->db->prepare('UPDATE usuario SET email = ?, nombre = ?, rol = ?, activo = ? WHERE id = ?')
-                 ->execute([$d['email'], $d['nombre'] ?: null, $d['rol'], $d['activo'], $id]);
-        if (!$d['activo']) {
-            $this->anularEnlaces($id);
+        $this->db->beginTransaction();
+        try {
+            $r = $fn();
+            $this->db->commit();
+            return $r;
+        } catch (\Throwable $t) {
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $t;
         }
-        $accion = (int)$antes['activo'] === 1 && !$d['activo'] ? 'baja' : ((int)$antes['activo'] === 0 && $d['activo'] ? 'restauracion' : 'modificacion');
-        $this->historial()->registrar('usuario', $id, $accion, self::publicos($antes), self::publicos($d));
     }
 
     // ------------------------------------------------------------------
@@ -150,12 +189,16 @@ final class Usuarios
         return null;
     }
 
+    /** Cambia la contraseña, cierra las sesiones y anula los enlaces, en una sola transacción. */
     public function cambiarClave(int $id, string $clave): void
     {
-        $this->db->prepare('UPDATE usuario SET password_hash = ?, clave_cambiada_en = NOW() WHERE id = ?')
-                 ->execute([password_hash($clave, PASSWORD_DEFAULT), $id]);
-        $this->anularEnlaces($id);
-        $this->historial()->registrar('usuario', $id, 'modificacion', ['clave' => 'anterior'], ['clave' => 'cambiada']);
+        $hash = password_hash($clave, PASSWORD_DEFAULT);
+        $this->enTransaccion(function () use ($id, $hash): void {
+            $this->db->prepare('UPDATE usuario SET password_hash = ?, clave_cambiada_en = NOW(), sesion_version = sesion_version + 1 WHERE id = ?')
+                     ->execute([$hash, $id]);
+            $this->anularEnlaces($id);
+            $this->historial()->registrar('usuario', $id, 'modificacion', ['clave' => 'anterior'], ['clave' => 'cambiada']);
+        });
     }
 
     public function registrarIngreso(int $id): void
@@ -167,18 +210,46 @@ final class Usuarios
     // Enlaces de acceso
     // ------------------------------------------------------------------
 
-    /** Crea un enlace nuevo (anula los anteriores) y devuelve el valor que va en la URL. */
-    public function crearEnlace(int $usuarioId, string $tipo): string
+    /**
+     * Crea un enlace para mandar a $email (el correo del usuario en el momento en que se leyó). Devuelve null si el
+     * usuario ya no tiene ese correo o no está activo: en ese caso no se emite nada.
+     */
+    public function crearEnlace(int $usuarioId, string $tipo, string $email): ?string
     {
         if (!isset(self::VIGENCIA[$tipo])) {
             throw new \InvalidArgumentException("Tipo de enlace desconocido: $tipo");
         }
-        $this->anularEnlaces($usuarioId);
-        $valor = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
-        $this->db->prepare('INSERT INTO usuario_token (usuario_id, hash, tipo, vence_en, creado_por)
-                            VALUES (?, ?, ?, DATE_ADD(NOW(), INTERVAL ? HOUR), ?)')
-                 ->execute([$usuarioId, hash('sha256', $valor), $tipo, self::VIGENCIA[$tipo], $this->actorId]);
-        return $valor;
+        $email = self::normalizarEmail($email);
+        $propia = !$this->db->inTransaction();
+        if ($propia) {
+            $this->db->beginTransaction();
+        }
+        try {
+            // Bloquea la fila del usuario: un cambio de correo simultáneo espera o ya se ve acá
+            $st = $this->db->prepare('SELECT email, activo FROM usuario WHERE id = ? FOR UPDATE');
+            $st->execute([$usuarioId]);
+            $u = $st->fetch();
+            if (!$u || !(int)$u['activo'] || self::normalizarEmail((string)$u['email']) !== $email) {
+                if ($propia) {
+                    $this->db->rollBack();
+                }
+                return null;
+            }
+            $this->anularEnlaces($usuarioId);
+            $valor = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+            $this->db->prepare('INSERT INTO usuario_token (usuario_id, hash, tipo, email, vence_en, creado_por)
+                                VALUES (?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? HOUR), ?)')
+                     ->execute([$usuarioId, hash('sha256', $valor), $tipo, $email, self::VIGENCIA[$tipo], $this->actorId]);
+            if ($propia) {
+                $this->db->commit();
+            }
+            return $valor;
+        } catch (\Throwable $t) {
+            if ($propia && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $t;
+        }
     }
 
     /** ¿Ya se mandó un enlace a este usuario hace muy poco? (freno de «Olvidé mi contraseña») */
@@ -190,7 +261,7 @@ final class Usuarios
     }
 
     /**
-     * Enlace vigente (sin usar, sin vencer, usuario activo) o null.
+     * Enlace vigente (sin usar, sin vencer, usuario activo y con el mismo correo al que se mandó) o null.
      * @return array{token_id:int,tipo:string,usuario:array<string,mixed>}|null
      */
     public function enlaceVigente(string $valor): ?array
@@ -200,7 +271,8 @@ final class Usuarios
         }
         $st = $this->db->prepare('SELECT t.id token_id, t.tipo, u.*
                                   FROM usuario_token t JOIN usuario u ON u.id = t.usuario_id
-                                  WHERE t.hash = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1');
+                                  WHERE t.hash = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1
+                                    AND t.email IS NOT NULL AND t.email = u.email');
         $st->execute([hash('sha256', $valor)]);
         $f = $st->fetch();
         if (!$f) {
@@ -215,26 +287,36 @@ final class Usuarios
     /** Usa el enlace: fija la contraseña y lo marca usado. Devuelve false si ya no estaba vigente. */
     public function usarEnlace(string $valor, string $clave): bool
     {
-        $this->db->beginTransaction();
-        try {
-            $e = $this->enlaceVigente($valor);
-            if (!$e) {
-                $this->db->rollBack();
-                return false;
-            }
-            $st = $this->db->prepare('UPDATE usuario_token SET usado_en = NOW() WHERE id = ? AND usado_en IS NULL');
-            $st->execute([$e['token_id']]);
-            if ($st->rowCount() !== 1) {
-                $this->db->rollBack();
-                return false;
-            }
-            $this->cambiarClave((int)$e['usuario']['id'], $clave);
-            $this->db->commit();
-            return true;
-        } catch (\Throwable $t) {
-            $this->db->rollBack();
-            throw $t;
+        // Orden de bloqueo igual que en actualizar() y crearEnlace(): primero el usuario y después sus enlaces.
+        // El enlace se vuelve a validar con el usuario ya bloqueado (un cambio de correo, perfil o estado en curso
+        // termina antes y lo anula, o espera a que este termine).
+        $st = $this->db->prepare('SELECT usuario_id FROM usuario_token WHERE hash = ?');
+        $st->execute([hash('sha256', $valor)]);
+        $usuarioId = $st->fetchColumn();
+        if ($usuarioId === false) {
+            return false;
         }
+        return $this->enTransaccion(function () use ($valor, $clave, $usuarioId): bool {
+            $this->db->prepare('SELECT id FROM usuario WHERE id = ? FOR UPDATE')->execute([(int)$usuarioId]);
+            $st = $this->db->prepare('SELECT t.id FROM usuario_token t JOIN usuario u ON u.id = t.usuario_id
+                WHERE t.hash = ? AND t.usuario_id = ? AND t.usado_en IS NULL AND t.vence_en > NOW() AND u.activo = 1
+                  AND t.email IS NOT NULL AND t.email = u.email
+                FOR UPDATE');
+            $st->execute([hash('sha256', $valor), (int)$usuarioId]);
+            $tokenId = $st->fetchColumn();
+            if ($tokenId === false) {
+                return false;
+            }
+            $this->db->prepare('UPDATE usuario_token SET usado_en = NOW() WHERE id = ?')->execute([(int)$tokenId]);
+            $this->cambiarClave((int)$usuarioId, $clave);
+            return true;
+        });
+    }
+
+    /** Cierra todas las sesiones abiertas del usuario (App::revalidarSesion compara esta versión). */
+    public function cerrarSesiones(int $usuarioId): void
+    {
+        $this->db->prepare('UPDATE usuario SET sesion_version = sesion_version + 1 WHERE id = ?')->execute([$usuarioId]);
     }
 
     public function anularEnlaces(int $usuarioId): void

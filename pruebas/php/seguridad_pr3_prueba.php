@@ -14,6 +14,8 @@ declare(strict_types=1);
  * Cuarta revisión (01/12/2026):
  *   8. una baja y la publicación de la caja simultáneas no quedan invertidas en el historial (404, no 410);
  *   9. un cambio de perfil y un restablecimiento de contraseña simultáneos no se traban entre sí.
+ * Quinta revisión (02/12/2026):
+ *  10. la corrección por planilla valida la vista previa contra la base vigente al conseguir el bloqueo de sus cajas.
  */
 
 use Aida\Archivos\Disco;
@@ -558,4 +560,99 @@ function prueba_importado_dado_de_baja_responde_410(): void
     (new Historial($db))->darDeBaja('registro', $id);
     $sitio = new Sitio($db, false, new Disco(sys_get_temp_dir()));
     Pruebas::igual('retirado', $sitio->estadoCodigo('C1R1')['estado'] ?? null, 'importado y dado de baja (410)');
+}
+
+// ---------------------------------------------------------------------
+// 10 · Corrección por planilla y edición simultánea
+// ---------------------------------------------------------------------
+
+/** Caja publicada con C1R1 «Original» y la planilla que lo cambia a «Planilla» (sin valor actual de control). */
+function pr3_correccion(): array
+{
+    $db = Pruebas::db();
+    $h = new Historial($db);
+    $cajaId = $h->crear('caja', ['numero' => 1, 'nombre' => 'Caja de prueba', 'publicada' => 1]);
+    $id = $h->crear('registro', ['caja_id' => $cajaId, 'numero' => 1, 'codigo' => 'C1R1', 'titulo' => 'Original',
+                                 'acceso' => 'publico', 'publicado' => 1]);
+    $filas = [['fila' => 2, 'registro' => 'C1R1', 'columna' => 'Título', 'valor_actual' => null,
+               'valor_nuevo' => 'Planilla', 'accion' => '', 'motivo' => '']];
+    $plan = (new Correccion($db))->plan($filas);
+    Pruebas::igual('aplicar', $plan['filas'][0]['estado'], 'la vista previa propone el cambio');
+    return [$id, $filas, $plan['firma']];
+}
+
+/** @return list<array{0:mixed,1:mixed}> cambios de título del registro en el historial (sin el alta) */
+function pr3_titulos(int $id): array
+{
+    $st = Pruebas::db()->prepare("SELECT cambios FROM auditoria WHERE entidad = 'registro' AND entidad_id = ? AND accion <> 'alta' ORDER BY id");
+    $st->execute([$id]);
+    $out = [];
+    foreach ($st->fetchAll(\PDO::FETCH_COLUMN) as $c) {
+        $c = json_decode((string)$c, true) ?: [];
+        if (isset($c['titulo'])) {
+            $out[] = $c['titulo'];
+        }
+    }
+    return $out;
+}
+
+function prueba_correccion_sin_cruces_se_aplica(): void
+{
+    [$id, $filas, $firma] = pr3_correccion();
+    $r = (new Correccion(Pruebas::db()))->aplicar($filas, 'prueba.xlsx', $firma);
+    Pruebas::igual(1, $r['registros'], 'registros corregidos');
+    Pruebas::igual('Planilla', Pruebas::db()->query("SELECT titulo FROM registro WHERE id = $id")->fetchColumn(), 'título');
+    Pruebas::igual([['Original', 'Planilla']], pr3_titulos($id), 'historial');
+}
+
+/**
+ * Un editor confirma «Editorial» mientras la corrección espera el bloqueo de la caja. La corrección tiene que ver ese
+ * cambio al conseguir el bloqueo: avisa que la base cambió, la ficha conserva «Editorial» y el historial anota solo
+ * Original → Editorial. El disparador demora el historial del editor (solo en su conexión) para que la corrección
+ * llegue mientras él todavía tiene la caja.
+ */
+function prueba_correccion_con_edicion_simultanea_avisa_que_la_base_cambio(): void
+{
+    [$id, $filas, $firma] = pr3_correccion();
+    Pruebas::db()->exec("CREATE TRIGGER prueba_demora BEFORE INSERT ON auditoria FOR EACH ROW
+        SET @demora = IF(@demorar = 1, SLEEP(1), 0)");
+    [$edito, $corrigio] = pr3_en_paralelo([
+        [0.0, function (\PDO $db) use ($id): bool {
+            $db->exec('SET @demorar = 1');
+            return (new Historial($db))->actualizar('registro', $id, ['titulo' => 'Editorial']) !== null;
+        }],
+        [0.3, function (\PDO $db) use ($filas, $firma): bool {
+            try {
+                (new Correccion($db))->aplicar($filas, 'prueba.xlsx', $firma);
+                return true;
+            } catch (\RuntimeException $e) {
+                if (str_starts_with($e->getMessage(), 'La base cambió')) {
+                    return false; // el aviso esperado al operador
+                }
+                throw $e;
+            }
+        }],
+    ]);
+    Pruebas::verdadero($edito, 'la edición se confirmó');
+    Pruebas::verdadero(!$corrigio, 'el operador recibe el aviso de que la base cambió');
+    Pruebas::igual('Editorial', Pruebas::db()->query("SELECT titulo FROM registro WHERE id = $id")->fetchColumn(), 'la ficha conserva la edición');
+    Pruebas::igual([['Original', 'Editorial']], pr3_titulos($id), 'el historial registra solo Original → Editorial');
+    Pruebas::igual(0, (int)Pruebas::db()->query("SELECT COUNT(*) FROM proceso WHERE tipo = 'correccion'")->fetchColumn(),
+        'no queda un proceso de corrección');
+}
+
+function prueba_correccion_no_se_aplica_dentro_de_otra_transaccion(): void
+{
+    [, $filas, $firma] = pr3_correccion();
+    $db = Pruebas::db();
+    $db->beginTransaction();
+    $fallo = false;
+    try {
+        (new Correccion($db))->aplicar($filas, 'prueba.xlsx', $firma);
+    } catch (\LogicException) {
+        $fallo = true;
+    } finally {
+        $db->rollBack();
+    }
+    Pruebas::verdadero($fallo, 'una transacción abierta de afuera fijaría una foto vieja de la base');
 }

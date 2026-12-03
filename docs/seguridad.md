@@ -53,6 +53,15 @@ Contra el commit anterior (2f32bb4) fallan 6 de las 25 pruebas.
 Las pruebas de R8 y R9 fuerzan el cruce con disparadores que demoran un paso (`SLEEP`). Contra c13fa29 fallan las dos
 que reproducen los casos (con R9, la base aborta el restablecimiento por bloqueo mutuo).
 
+### Quinta revisión (02/12/2026)
+
+| Caso | Problema | Corrección | Prueba |
+|---|---|---|---|
+| R10 | `Correccion::aplicar()` comparaba la firma de la vista previa antes de bloquear las cajas: si la planilla esperaba el bloqueo, se aplicaba sobre datos que cambiaron durante la espera (MariaDB 11.8 con `innodb_snapshot_isolation` activo cortaba con el error 1020; sin él, pisaba la edición y el historial anotaba un «antes» viejo) | Primero se averigua qué cajas toca la planilla, fuera de la transacción; la transacción empieza bloqueándolas (lectura con bloqueo, que no fija la foto de REPEATABLE READ) y recién después recalcula el plan y compara la firma, así la primera lectura ya ve lo confirmado durante la espera. No se puede llamar dentro de otra transacción | `prueba_correccion_*` (dos conexiones: un editor confirma «Editorial» mientras la planilla espera) |
+
+Contra ee16f96 fallan 2 de las 31 pruebas (la planilla pisaba «Editorial»). Probado en MariaDB 10.11; en 11.8 la
+transacción ya no puede ver una foto anterior al bloqueo, que es lo que disparaba el 1020.
+
 Mientras corre una importación, sus cajas quedan bloqueadas: el backoffice espera para cambiar su publicación o la de
 sus registros hasta que termine.
 

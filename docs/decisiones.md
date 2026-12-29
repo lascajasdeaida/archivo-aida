@@ -212,9 +212,11 @@ Registro de las decisiones que condicionan el código. Cada una con su fecha y s
   `publicado = 1` y con acceso distinto de «a revisar». Se publica y despublica desde la página de la caja en el backoffice
   (admin y editor), por `Historial`. Si no hay ninguna publicada, el inicio muestra «Todavía no hay cajas publicadas» (no un error).
   Las cifras del sitio (inicio, «Sobre») cuentan solo lo publicado.
-- **Etapas:** la tabla `periodo` está vacía; mientras tanto el inicio muestra las 5 etapas del sitio actual
-  (`Sitio::ETAPAS_SITIO_ACTUAL`), todas «Sin cajas asignadas», y la faceta «Etapa» no aparece en Explorar. Cuando se carguen
-  períodos y se asignen a cajas publicadas, mandan ellos (enlace y faceta por slug del nombre).
+- **Etapas** (cliente, 27/11 y 29/12/2026): son cuatro, Inicios, Exilio, Regreso y Caos Creativo. "Sobre Aída" no es etapa, es la biografía.
+  La directora asignó una a cada caja (`docs/datos/etapas-cajas.csv`) y se cargan con `php bin/etapas.php` (admite `--simular`).
+  La caja 67 (Calígula) queda sin etapa: no tiene material para digitalizar. Las 71 a 74 figuran en la planilla y todavía
+  no existen en el catálogo; al crearlas, se vuelve a correr. La faceta "Etapa" aparece en Explorar con las cajas publicadas.
+  Si `periodo` estuviera vacía, el sitio muestra las cuatro sin cajas asignadas (`Sitio::ETAPAS_SITIO_ACTUAL`).
 - **Facetas de tipo y descriptor** muestran los términos aprobados **y los propuestos** (los mismos que la ficha), sin descartados,
   fusionados ni basura sin letras. Hoy los 108 términos están «propuesto»: mostrar solo aprobados dejaría las facetas vacías.
   Términos con la misma grafía se juntan por slug en la URL (`tipo=carta`).

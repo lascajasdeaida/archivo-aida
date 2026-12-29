@@ -308,7 +308,6 @@ final class Sitio
         ['nombre' => 'Exilio', 'desde' => 1976, 'hasta' => 1979],
         ['nombre' => 'Regreso', 'desde' => 1979, 'hasta' => 2013],
         ['nombre' => 'Caos Creativo', 'desde' => 1963, 'hasta' => 2009],
-        ['nombre' => 'Sobre Aída', 'desde' => 1938, 'hasta' => 2013],
     ];
 
     /**
